@@ -85,7 +85,11 @@ internal data class BtTask(
     val status: String,
     val addedAt: Long,
     val kind: String = KIND_BT,
-    val demo: Boolean = false
+    val demo: Boolean = false,
+    val finalPath: String = "",
+    val partPath: String = "",
+    val etag: String = "",
+    val totalSize: Long = 0
 ) {
     companion object {
         const val KIND_BT = "BT"
@@ -115,7 +119,11 @@ internal fun loadBtTasks(prefs: SharedPreferences): List<BtTask> {
                 status = o.optString("status", BT_STATUS_PENDING),
                 addedAt = o.optLong("addedAt"),
                 kind = o.optString("kind", BtTask.KIND_BT),
-                demo = o.optBoolean("demo", false)
+                demo = o.optBoolean("demo", false),
+                finalPath = o.optString("finalPath"),
+                partPath = o.optString("partPath"),
+                etag = o.optString("etag"),
+                totalSize = o.optLong("totalSize")
             )
         }
     }.getOrDefault(emptyList())
@@ -133,6 +141,10 @@ internal fun saveBtTasks(prefs: SharedPreferences, tasks: List<BtTask>) {
                 .put("addedAt", t.addedAt)
                 .put("kind", t.kind)
                 .put("demo", t.demo)
+                .put("finalPath", t.finalPath)
+                .put("partPath", t.partPath)
+                .put("etag", t.etag)
+                .put("totalSize", t.totalSize)
         )
     }
     prefs.edit().putString(KEY_BT_TASKS, arr.toString()).apply()
@@ -299,13 +311,23 @@ internal fun BtScreen(onMenu: () -> Unit) {
             ) {
                 TorrentEngine.addTorrentUrl(t.id, t.link, defaultDownloadDir(context))
             } else if (t.kind == BtTask.KIND_HTTP && t.status != "已完成" && t.status != "失败" && restored.add(t.id)) {
-                HttpDownloadEngine.start(t.id, t.link, defaultDownloadDir(context), t.name)
-                if (t.status == "已暂停") HttpDownloadEngine.pause(t.id)
+                HttpDownloadEngine.start(
+                    taskId = t.id,
+                    url = t.link,
+                    saveDir = defaultDownloadDir(context),
+                    requestedName = t.name,
+                    finalPath = t.finalPath,
+                    partPath = t.partPath,
+                    etag = t.etag,
+                    total = t.totalSize,
+                    startPaused = t.status == "已暂停"
+                )
             } else if (t.kind == BtTask.KIND_HTTP && t.status == "已完成") {
                 if (httpStates[t.id] == null) {
-                    HttpDownloadEngine.findCompletedFile(defaultDownloadDir(context), t.name)?.let { f ->
-                        HttpDownloadEngine.attachExisting(t.id, f)
-                    }
+                    val exact = t.finalPath.takeIf { it.isNotBlank() }?.let { File(it) }
+                        ?.takeIf { it.isFile }
+                    val f = exact ?: HttpDownloadEngine.findCompletedFile(defaultDownloadDir(context), t.name)
+                    f?.let { HttpDownloadEngine.attachExisting(t.id, it) }
                 }
             }
         }
@@ -401,10 +423,20 @@ internal fun BtScreen(onMenu: () -> Unit) {
                 "失败" -> "失败"
                 else -> t.status
             }
-            if (target != t.status) {
-                changed = true
-                t.copy(status = target)
+            val synced = if (t.kind == BtTask.KIND_HTTP) {
+                val s = httpStates[t.id]
+                if (s != null) {
+                    t.copy(
+                        finalPath = s.finalPath,
+                        partPath = s.partPath,
+                        etag = s.etag,
+                        totalSize = s.total
+                    )
+                } else t
             } else t
+            val withStatus = if (target != synced.status) synced.copy(status = target) else synced
+            if (withStatus != t) changed = true
+            withStatus
         }
         if (changed) {
             tasks = next

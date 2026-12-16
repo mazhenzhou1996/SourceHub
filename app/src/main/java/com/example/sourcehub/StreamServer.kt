@@ -13,15 +13,18 @@ import java.net.ServerSocket
 import java.net.Socket
 
 /**
- * 本地 127.0.0.1 HTTP 流服务，给播放器提供带 Range 的媒体流：
- * - BT 任务：按播放区间把对应分片设成 time-critical 并等待校验完成，再读本地文件输出
- * - HTTP 任务：等待 .part 文件下载到请求位置后增量输出
+ * 本地 127.0.0.1 HTTP 流服务，给播放器提供带 Range 的媒体流。
+ * 增量输出：不等整个请求落盘，HEAD 立即返回头；GET 按当前已就绪区间边到边发，
+ * 接近下载边界时短等后续数据；拖动进度/断开连接时及时停止等待并释放临时优先级。
  */
 internal object StreamServer {
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile var port: Int = 0
         private set
     @Volatile private var started = false
+
+    private const val WINDOW_PIECES = 8
+    private const val OVERALL_DEADLINE_MS = 120_000L
 
     fun start(context: Context) {
         if (started && serverSocket?.isClosed == false) return
@@ -103,6 +106,10 @@ internal object StreamServer {
         out.flush()
     }
 
+    // ------------------------------------------------------------------
+    // BT 任务：滑动窗口优先级 + 逐片就绪后增量输出
+    // ------------------------------------------------------------------
+
     private fun serveBt(out: OutputStream, method: String, taskId: Long, fileIndex: Int, rangeHeader: String?) {
         val handle = TorrentEngine.handleFor(taskId)
         if (handle == null) {
@@ -135,110 +142,185 @@ internal object StreamServer {
         val startPiece = ((fileOffset + start) / pieceLength).toInt()
         val endPiece = ((fileOffset + end) / pieceLength).toInt()
 
-        // 把播放区间内的分片提到最高优先级，并按顺序设置截止时间
-        for (p in startPiece..endPiece) {
+        val file = File(handle.savePath(), fs.filePath(fileIndex))
+
+        // HEAD：元信息已确定，直接返回响应头，不等分片；GET 先写头再增量输出
+        if (method.equals("HEAD", ignoreCase = true)) {
+            writeMediaHeaders(out, file.name, fileSize, start, end, rangeHeader != null)
+            return
+        }
+        writeMediaHeaders(out, file.name, fileSize, start, end, rangeHeader != null)
+
+        val touched = HashSet<Int>()
+        fun prioritize(p: Int) {
             runCatching {
                 handle.piecePriority(p, Priority.TOP_PRIORITY)
                 handle.setPieceDeadline(p, 200 + (p - startPiece) * 20)
             }
+            touched.add(p)
         }
+        for (p in startPiece..minOf(endPiece, startPiece + WINDOW_PIECES)) prioritize(p)
 
-        val deadline = System.currentTimeMillis() + 120_000
-        while (System.currentTimeMillis() < deadline) {
-            var allHave = true
-            for (p in startPiece..endPiece) {
-                if (!handle.havePiece(p)) {
-                    allHave = false
-                    break
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(start)
+                var pos = start
+                val buf = ByteArray(64 * 1024)
+                val deadline = System.currentTimeMillis() + OVERALL_DEADLINE_MS
+                while (pos <= end && System.currentTimeMillis() < deadline) {
+                    if (!handle.isValid) break
+                    val piece = ((fileOffset + pos) / pieceLength).toInt()
+                    if (!handle.havePiece(piece)) {
+                        prioritize(piece)
+                        for (q in piece + 1..minOf(endPiece, piece + WINDOW_PIECES)) prioritize(q)
+                        try { Thread.sleep(120) } catch (_: InterruptedException) { return }
+                        continue
+                    }
+                    val pieceGlobalEnd = (piece + 1).toLong() * pieceLength - 1
+                    val pieceFileEnd = (pieceGlobalEnd - fileOffset).coerceAtLeast(pos)
+                    val wantEnd = minOf(end, pieceFileEnd)
+                    val want = minOf(buf.size.toLong(), wantEnd - pos + 1, end - pos + 1).toInt()
+                    if (want <= 0) {
+                        try { Thread.sleep(120) } catch (_: InterruptedException) { return }
+                        continue
+                    }
+                    val n = raf.read(buf, 0, want)
+                    if (n <= 0) {
+                        try { Thread.sleep(120) } catch (_: InterruptedException) { return }
+                        continue
+                    }
+                    out.write(buf, 0, n)
+                    out.flush()
+                    pos += n
                 }
             }
-            if (allHave) break
-            // 周期性刷新头部分片截止时间，保证播放优先于其他分片
-            runCatching {
-                handle.setPieceDeadline(startPiece, 50)
-                if (!handle.isValid) return@runCatching
-            }
-            try {
-                Thread.sleep(120)
-            } catch (_: InterruptedException) {
-                return
-            }
-            if (Thread.currentThread().isInterrupted) return
-        }
-
-        var allHave = true
-        for (p in startPiece..endPiece) {
-            if (!handle.havePiece(p)) {
-                allHave = false
-                break
+        } catch (_: Throwable) {
+            // 播放器断开或文件暂不可读：结束输出即可
+        } finally {
+            // 释放为本片播放临时抬高的优先级与截止时间
+            touched.forEach { p ->
+                runCatching {
+                    handle.piecePriority(p, Priority.DEFAULT)
+                    handle.setPieceDeadline(p, 0)
+                }
             }
         }
-        if (!allHave) {
-            writeError(out, 504, "Timeout waiting for pieces")
-            return
-        }
-
-        val file = File(handle.savePath(), fs.filePath(fileIndex))
-        if (!file.isFile) {
-            writeError(out, 404, "File not ready")
-            return
-        }
-        serveFile(out, method, file, fileSize, start, end, rangeHeader != null)
     }
 
+    // ------------------------------------------------------------------
+    // HTTP 任务：按已下载可读区间增量输出，接近边界短等后续
+    // ------------------------------------------------------------------
+
     private fun serveHttp(out: OutputStream, method: String, taskId: Long, rangeHeader: String?) {
-        val initialState = HttpDownloadEngine.stateFor(taskId)
-        if (initialState == null) {
+        var state = HttpDownloadEngine.stateFor(taskId)
+        if (state == null) {
             writeError(out, 404, "Task not found")
             return
         }
-        // 任务刚启动时 .part 文件可能还没创建，稍等一会儿
         var file = HttpDownloadEngine.fileFor(taskId)
         val fileDeadline = System.currentTimeMillis() + 5_000
         while (file == null && System.currentTimeMillis() < fileDeadline) {
             Thread.sleep(100)
             file = HttpDownloadEngine.fileFor(taskId)
+            state = HttpDownloadEngine.stateFor(taskId) ?: break
         }
         if (file == null) {
             writeError(out, 404, "File not ready")
             return
         }
-        var state: HttpTaskState = initialState
-        // 等拿到总长度（响应头）再开始输出
-        val headerDeadline = System.currentTimeMillis() + 15_000
-        while (state.total <= 0 && state.state != "已完成" && state.state != "失败" &&
-            System.currentTimeMillis() < headerDeadline
-        ) {
-            Thread.sleep(100)
-            val fresh = HttpDownloadEngine.stateFor(taskId) ?: break
-            state = fresh
-        }
-        val total = when {
+
+        val completed = state.state == "已完成"
+        // 已知总长才用于 Range 校验；下载中且总长未知时，不用临时文件长度冒充最终长度
+        val knownTotal = when {
             state.total > 0 -> state.total
-            else -> file.length()
+            completed -> file.length()
+            else -> 0L
         }
-        if (total <= 0) {
-            writeError(out, 404, "Not ready")
+
+        val start: Long
+        val end: Long
+        val partial: Boolean
+        if (knownTotal > 0) {
+            val requested = parseRange(rangeHeader, knownTotal)
+            if (requested == null) {
+                writeError(out, 416, "Range Not Satisfiable")
+                return
+            }
+            start = requested.first
+            end = requested.second
+            partial = rangeHeader != null
+        } else {
+            // 总长未知：200 流式，从 0 开始，不声明固定长度
+            start = 0L
+            end = Long.MAX_VALUE
+            partial = false
+        }
+
+        // HEAD：元信息能确定就立即返回头；GET 先写头再增量输出
+        if (method.equals("HEAD", ignoreCase = true)) {
+            writeMediaHeaders(out, file.name, knownTotal, start, end, partial)
             return
         }
-        val requested = parseRange(rangeHeader, total)
-        if (requested == null) {
-            writeError(out, 416, "Range Not Satisfiable")
-            return
+        writeMediaHeaders(out, file.name, knownTotal, start, end, partial)
+
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(start)
+                var pos = start
+                val buf = ByteArray(64 * 1024)
+                val deadline = System.currentTimeMillis() + OVERALL_DEADLINE_MS
+                while (pos <= end && System.currentTimeMillis() < deadline) {
+                    val fresh = HttpDownloadEngine.stateFor(taskId) ?: break
+                    if (fresh.state == "失败") break
+                    val boundary = when {
+                        fresh.state == "已完成" -> file.length()
+                        fresh.downloaded > 0 -> minOf(fresh.downloaded, file.length())
+                        else -> file.length()
+                    }
+                    val want = minOf(buf.size.toLong(), end - pos + 1, boundary - pos)
+                    if (want <= 0) {
+                        if (fresh.state == "已完成") break
+                        Thread.sleep(120)
+                        continue
+                    }
+                    val n = raf.read(buf, 0, want.toInt())
+                    if (n <= 0) {
+                        if (fresh.state == "已完成") break
+                        Thread.sleep(120)
+                        continue
+                    }
+                    out.write(buf, 0, n)
+                    out.flush()
+                    pos += n
+                }
+            }
+        } catch (_: Throwable) {
+            // 播放器断开：结束输出
         }
-        val (start, end) = requested
-        val waitDeadline = System.currentTimeMillis() + 120_000
-        while (System.currentTimeMillis() < waitDeadline) {
-            val current = HttpDownloadEngine.stateFor(taskId) ?: break
-            if (current.state == "已完成" || current.state == "失败" || current.downloaded >= end + 1) break
-            Thread.sleep(120)
+    }
+
+    // ------------------------------------------------------------------
+    // 协议辅助
+    // ------------------------------------------------------------------
+
+    private fun writeMediaHeaders(
+        out: OutputStream,
+        fileName: String,
+        totalSize: Long,
+        start: Long,
+        end: Long,
+        partial: Boolean
+    ) {
+        val length = if (totalSize > 0) end - start + 1 else -1L
+        val header = buildString {
+            append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+            append("Content-Type: ${mimeFor(fileName)}\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            if (length > 0) append("Content-Length: $length\r\n")
+            if (partial && totalSize > 0) append("Content-Range: bytes $start-$end/$totalSize\r\n")
+            append("Connection: close\r\n\r\n")
         }
-        val currentFile = HttpDownloadEngine.fileFor(taskId) ?: file
-        if (currentFile.length() < end + 1) {
-            writeError(out, 504, "Timeout waiting for data")
-            return
-        }
-        serveFile(out, method, currentFile, total, start, end, rangeHeader != null)
+        runCatching { out.write(header.toByteArray(Charsets.US_ASCII)); out.flush() }
     }
 
     private fun parseRange(header: String?, size: Long): Pair<Long, Long>? {
@@ -266,43 +348,6 @@ internal object StreamServer {
             }
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    private fun serveFile(
-        out: OutputStream,
-        method: String,
-        file: File,
-        totalSize: Long,
-        start: Long,
-        end: Long,
-        partial: Boolean
-    ) {
-        val length = end - start + 1
-        val header = buildString {
-            append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
-            append("Content-Type: ${mimeFor(file.name)}\r\n")
-            append("Accept-Ranges: bytes\r\n")
-            append("Content-Length: $length\r\n")
-            if (partial) append("Content-Range: bytes $start-$end/$totalSize\r\n")
-            append("Connection: close\r\n\r\n")
-        }
-        out.write(header.toByteArray(Charsets.US_ASCII))
-        if (method.equals("HEAD", ignoreCase = true)) return
-        try {
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(start)
-                val buf = ByteArray(64 * 1024)
-                var remaining = length
-                while (remaining > 0) {
-                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                    val n = raf.read(buf, 0, toRead)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    remaining -= n
-                }
-            }
-        } catch (_: Throwable) {
         }
     }
 
