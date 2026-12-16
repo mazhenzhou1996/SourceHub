@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.libtorrent4j.AddTorrentParams
+import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
@@ -77,6 +78,20 @@ internal fun limitToBytesPerSec(label: String): Int {
  * 取一份独立的 TorrentHandle，避免 native 层 use-after-free（SIGSEGV）。
  */
 object TorrentEngine {
+    /** 追加到每个任务的公共 tracker，缓解原种子 tracker 失效/失联导致的做种来源不足 */
+    private val PUBLIC_TRACKERS = listOf(
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.bittor.pub:1337/announce",
+        "udp://tracker.moeking.me:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://tracker.bt-hash.com:451/announce",
+        "http://tracker.opentrackr.org:1337/announce"
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hashByTask = ConcurrentHashMap<Long, Sha1Hash>()
     private val taskIdByHashHex = ConcurrentHashMap<String, Long>()
@@ -101,6 +116,70 @@ object TorrentEngine {
         taskIdByHashHex[hash.toHex()] = taskId
     }
 
+    // SWIG 枚举按二进制类名反射取 swigValue，避免 Kotlin 嵌套枚举符号解析问题
+    private fun swigEnumValue(binaryClass: String, field: String): Int {
+        val cls = Class.forName(binaryClass)
+        val obj = cls.getField(field).get(null) ?: return -1
+        return cls.getMethod("swigValue").invoke(obj) as Int
+    }
+
+    /**
+     * 速度对标调优：NAT 穿透（UPnP/NAT-PMP/LSD）、uTP+TCP 双栈、加密握手、
+     * 全 tracker 汇报、连接/做种槽位与磁盘队列参数。
+     */
+    private fun tuneSpeedSettings(s: SettingsPack) {
+        val boolCls = "org.libtorrent4j.swig.settings_pack\$bool_types"
+        val intCls = "org.libtorrent4j.swig.settings_pack\$int_types"
+        val policyCls = "org.libtorrent4j.swig.settings_pack\$enc_policy"
+        val levelCls = "org.libtorrent4j.swig.settings_pack\$enc_level"
+        fun b(name: String) = swigEnumValue(boolCls, name)
+        fun i(name: String) = swigEnumValue(intCls, name)
+        // 穿透与本地发现
+        s.setBoolean(b("enable_lsd"), true)
+        s.setBoolean(b("enable_upnp"), true)
+        s.setBoolean(b("enable_natpmp"), true)
+        // uTP 与 TCP 双栈，避免单一协议被运营商 QoS 限制
+        s.setBoolean(b("enable_outgoing_utp"), true)
+        s.setBoolean(b("enable_incoming_utp"), true)
+        s.setBoolean(b("enable_outgoing_tcp"), true)
+        s.setBoolean(b("enable_incoming_tcp"), true)
+        // 加密握手：优先加密、允许明文兼容，降低对明文 BT 流量的限速
+        val encEnabled = swigEnumValue(policyCls, "pe_enabled")
+        val encBoth = swigEnumValue(levelCls, "pe_both")
+        s.setInteger(i("out_enc_policy"), encEnabled)
+        s.setInteger(i("in_enc_policy"), encEnabled)
+        s.setInteger(i("allowed_enc_level"), encBoth)
+        // tracker 策略：全部 tier、全部 tracker 都汇报，优先 UDP tracker
+        s.setBoolean(b("announce_to_all_trackers"), true)
+        s.setBoolean(b("announce_to_all_tiers"), true)
+        s.setBoolean(b("prefer_udp_trackers"), true)
+        // 连接与调度
+        s.setInteger(i("connections_limit"), 500)
+        s.setInteger(i("unchoke_slots_limit"), 8)
+        s.setInteger(i("active_downloads"), 8)
+        s.setInteger(i("active_seeds"), 5)
+        s.setInteger(i("active_limit"), 15)
+        s.setInteger(i("max_peerlist_size"), 3000)
+        s.setInteger(i("connection_speed"), 30)
+        s.setBoolean(b("close_redundant_connections"), true)
+        s.setBoolean(b("smooth_connects"), true)
+        s.setBoolean(b("prioritize_partial_pieces"), true)
+        s.setBoolean(b("seeding_outgoing_connections"), true)
+        // 磁盘：16 MiB 排队写入缓冲，2 线程校验分片
+        s.setInteger(i("max_queued_disk_bytes"), 16 * 1024 * 1024)
+        s.setInteger(i("hashing_threads"), 2)
+    }
+
+    /** 任务加入会话后补齐公共 tracker，避免原 tracker 失联时无节点可连 */
+    private fun addPublicTrackers(handle: TorrentHandle) {
+        runCatching {
+            val existing = handle.trackers().map { it.url() }.toSet()
+            PUBLIC_TRACKERS.forEach { url ->
+                if (url !in existing) runCatching { handle.addTracker(AnnounceEntry(url)) }
+            }
+        }
+    }
+
     private val alertListener = object : AlertListener {
         override fun types(): IntArray? = null
 
@@ -114,6 +193,7 @@ object TorrentEngine {
                         val taskId = taskIdByHashHex[hash.toHex()] ?: return
                         registerHash(taskId, hash)
                         val handle = findHandle(taskId) ?: return
+                        addPublicTrackers(handle)
                         if (taskId in pausedTasks) runCatching { handle.pause() }
                         runCatching { refreshOne(taskId, handle) }
                     }
@@ -161,6 +241,7 @@ object TorrentEngine {
                 val settings = SettingsPack()
                 val sm = SessionManager()
                 sm.addListener(alertListener)
+                tuneSpeedSettings(settings)
                 sm.start(SessionParams(settings))
                 session = sm
                 started = true
@@ -187,7 +268,7 @@ object TorrentEngine {
             try {
                 sm.downloadRateLimit(limitToBytesPerSec(prefs.getString("bt_download_limit", "不限") ?: "不限"))
                 sm.uploadRateLimit(limitToBytesPerSec(prefs.getString("bt_upload_limit", "不限") ?: "不限"))
-                sm.maxConnections(prefsInt(prefs, "bt_max_connections", 200))
+                sm.maxConnections(prefsInt(prefs, "bt_max_connections", 500))
                 if (prefs.getBoolean("bt_dht", true)) {
                     if (!sm.isDhtRunning()) sm.startDht()
                 } else {
