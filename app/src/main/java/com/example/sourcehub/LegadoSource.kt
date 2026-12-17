@@ -82,21 +82,51 @@ private fun legadoHeaders(src: LegadoBookSource?, extra: Map<String, String> = e
 }
 
 internal object LegadoHttp {
-    fun get(url: String, headers: Map<String, String>, timeoutMs: Int): String {
+    fun get(url: String, headers: Map<String, String>, timeoutMs: Int): String =
+        request(url, headers, timeoutMs, timeoutMs, "GET", null, null)
+
+    /**
+     * 通用请求：支持 GET/POST 表单，可指定请求体编码与响应解码字符集。
+     * @param method GET/POST；@param body 已按表单模板拼好的请求体；@param charsetName 源站指定字符集（gbk/utf-8 等）
+     */
+    fun request(
+        url: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+        method: String = "GET",
+        body: String? = null,
+        charsetName: String? = null
+    ): String {
         if (url.isBlank()) throw IOException("地址为空")
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs
+        conn.connectTimeout = connectMs
+        conn.readTimeout = readMs
         conn.instanceFollowRedirects = true
-        conn.requestMethod = "GET"
-        headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        val isPost = method.equals("POST", true)
+        conn.requestMethod = if (isPost) "POST" else "GET"
+        headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) conn.setRequestProperty(k, v) }
+
+        val bodyCharset = runCatching { charsetName?.let { Charset.forName(it.trim()) } }.getOrNull() ?: Charsets.UTF_8
+        val bodyBytes = if (isPost && !body.isNullOrBlank()) {
+            if (!conn.requestProperties.containsKey("Content-Type")) {
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=${bodyCharset.name()}")
+            }
+            body.toByteArray(bodyCharset)
+        } else null
+
         try {
+            if (bodyBytes != null) {
+                conn.doOutput = true
+                conn.outputStream.use { it.write(bodyBytes) }
+            }
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code")
             val bytes = conn.inputStream.use { it.readBytes() }
             val ct = conn.contentType.orEmpty()
-            val csName = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE).find(ct)?.groupValues?.get(1)
-            val charset = runCatching { Charset.forName(csName ?: "UTF-8") }.getOrDefault(Charsets.UTF_8)
+            val ctCsName = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE).find(ct)?.groupValues?.get(1)
+            val decoderName = charsetName?.trim()?.takeIf { it.isNotBlank() } ?: ctCsName
+            val charset = runCatching { Charset.forName(decoderName ?: "UTF-8") }.getOrDefault(Charsets.UTF_8)
             var text = String(bytes, charset)
             if (charset == Charsets.UTF_8 && text.contains('\uFFFD')) {
                 runCatching { String(bytes, Charset.forName("GB18030")) }
@@ -109,6 +139,52 @@ internal object LegadoHttp {
             conn.disconnect()
         }
     }
+}
+
+/** Legado 地址描述符：`路径,{ "method":"POST", "body":"...", "charset":"gbk", "headers":{...} }` */
+private data class LegadoRequestOptions(
+    val method: String = "GET",
+    val body: String? = null,
+    val charset: String? = null,
+    val headers: Map<String, String> = emptyMap()
+)
+
+/** 拆分 Legado 地址与其描述符后缀；单引号写法按容错 JSON 解析。 */
+private fun parseLegadoDescriptor(rawIn: String): Pair<String, LegadoRequestOptions> {
+    var raw = rawIn.trim().removePrefix("\uFEFF")
+    if (raw.startsWith("<js>")) raw = raw.removePrefix("<js>").removeSuffix("</js>").trim()
+    val m = Regex(",\\s*\\{").find(raw) ?: return raw to LegadoRequestOptions()
+    val path = raw.substring(0, m.range.first)
+    val braceStart = raw.indexOf('{', m.range.first)
+    val braceEnd = raw.lastIndexOf('}')
+    val optText = if (braceStart in 0..braceEnd) raw.substring(braceStart, braceEnd + 1) else ""
+    val opts = runCatching {
+        val normalized = optText.replace("'", "\"")
+        val o = JSONObject(normalized)
+        val method = o.optString("method").ifBlank { "GET" }
+        val body = o.optString("body").ifBlank { null }
+        val charset = o.optString("charset").ifBlank { null }
+        val hdrObj = o.optJSONObject("headers")
+        val hdr = if (hdrObj != null) {
+            HashMap<String, String>().apply {
+                hdrObj.keys().forEach { k -> this[k] = hdrObj.optString(k) }
+            }
+        } else emptyMap()
+        LegadoRequestOptions(method, body, charset, hdr)
+    }.getOrDefault(LegadoRequestOptions())
+    return path to opts
+}
+
+/** 按指定字符集编码查询词（表单/URL 参数用）。 */
+internal fun legadoEncode(value: String, charset: Charset): String =
+    URLEncoder.encode(value, charset.name())
+
+/** 把底层网络异常翻译成手机上易读的中文提示。 */
+internal fun describeNetworkError(t: Throwable): String = when (t) {
+    is java.net.UnknownHostException -> "无法解析域名，检查网络或该源站是否可访问"
+    is java.net.SocketTimeoutException, is java.io.InterruptedIOException -> "连接超时，源站响应过慢，请稍后重试"
+    is javax.net.ssl.SSLException, is java.security.cert.CertPathValidatorException -> "证书不受信任/TLS 连接失败，源站加密配置异常"
+    else -> t.message ?: "网络请求失败"
 }
 
 internal data class RuleContext(
@@ -322,6 +398,8 @@ internal class LegadoJsBridge(
     private val ctx: RuleContext,
     private val timeoutMs: Int
 ) {
+    private val state = HashMap<String, Any?>()
+
     fun ajax(url: String): String = LegadoHttp.get(resolveUrl(ctx.baseUrl, url), ctx.headers, timeoutMs)
     fun connect(url: String): String = ajax(url)
     fun ajax(url: String, headers: String): String {
@@ -333,6 +411,20 @@ internal class LegadoJsBridge(
         }.getOrDefault(emptyMap())
         return LegadoHttp.get(resolveUrl(ctx.baseUrl, url), ctx.headers + extra, timeoutMs)
     }
+
+    /** 简单的桥接状态存取：供 @js 规则在 java.put/java.get 之间传递中间值。 */
+    fun put(key: String, value: Any?) { state[key] = value }
+    fun get(key: String): Any? = state[key]
+    fun getString(key: String): String = state[key]?.toString().orEmpty()
+
+    fun encodeURI(s: String, charset: String?): String {
+        val cs = runCatching { charset?.let { Charset.forName(it.trim()) } }.getOrNull() ?: Charsets.UTF_8
+        return URLEncoder.encode(s, cs.name())
+    }
+
+    fun toast(msg: Any?) { Log.d("LegadoJs", msg?.toString().orEmpty()) }
+    fun longToast(msg: Any?) { Log.d("LegadoJs", msg?.toString().orEmpty()) }
+
     fun log(msg: Any?) {
         Log.d("LegadoJs", msg?.toString().orEmpty())
     }
@@ -859,17 +951,44 @@ internal object LegadoService {
     suspend fun search(source: SourceItem, query: String, timeoutMs: Int): List<ResourceItem> =
         withContext(Dispatchers.IO) {
             val src = parseBookSource(source)
-            var searchUrl = src.searchUrl
-            if (searchUrl.isBlank()) {
+            var raw = src.searchUrl
+            if (raw.isBlank()) {
                 throw IOException("该书源未配置 searchUrl，无法搜索")
             }
-            val ctx = ctxFor(src, src.sourceUrl.ifBlank { searchUrl }, query, 1, timeoutMs)
-            searchUrl = LegadoRules.interpolate(searchUrl, ctx, null, "")
-                .replace("{{key}}", URLEncoder.encode(query, "UTF-8"))
-                .replace("{{page}}", "1")
-            searchUrl = resolveUrl(src.sourceUrl, searchUrl)
-            val body = LegadoHttp.get(searchUrl, ctx.headers, timeoutMs)
-            parseListPage(source, src.ruleSearch, body, searchUrl, ctx, "书源缺少 ruleSearch.bookList")
+            val ctx = ctxFor(src, src.sourceUrl.ifBlank { raw }, query, 1, timeoutMs)
+
+            // <js> 包裹先解包；@js: 脚本在 Rhino 里预处理出最终地址（可能仍带描述符后缀）
+            var work = raw
+            if (work.startsWith("<js>")) work = work.removePrefix("<js>").removeSuffix("</js>").trim()
+            if (work.startsWith("@js:")) {
+                work = runCatching {
+                    LegadoJs.eval(work.substring(4), ctx, "")
+                }.getOrDefault(work)
+            }
+            raw = work
+
+            val (path0, opts) = parseLegadoDescriptor(raw)
+            val charset = runCatching { opts.charset?.let { Charset.forName(it.trim()) } }.getOrNull() ?: Charsets.UTF_8
+            val filledPath = LegadoRules.interpolate(path0, ctx, null, "")
+                .replace("{{key}}", legadoEncode(ctx.key, charset))
+                .replace("{{page}}", ctx.page.toString())
+            val url = resolveUrl(src.sourceUrl, filledPath)
+            val headers = ctx.headers + opts.headers
+            val body = opts.body?.let {
+                LegadoRules.interpolate(it, ctx, null, "")
+                    .replace("{{key}}", legadoEncode(ctx.key, charset))
+                    .replace("{{page}}", ctx.page.toString())
+            }
+            val resp = LegadoHttp.request(
+                url = url,
+                headers = headers,
+                connectMs = timeoutMs,
+                readMs = timeoutMs,
+                method = opts.method,
+                body = body,
+                charsetName = opts.charset
+            )
+            parseListPage(source, src.ruleSearch, resp, url, ctx, "书源缺少 ruleSearch.bookList")
         }
 
     /** 读取书源的分类列表：解析 exploreUrl（若 exploreUrl 是指向列表的链接则先抓取）。 */
@@ -980,7 +1099,11 @@ internal object LegadoImport {
         throw IOException("不是有效的书源 JSON（既不是数组，也找不到 bookSources/sources/data 列表）")
     }
 
-    private fun fetchIfUrl(input: String, timeoutMs: Int): String {
+    // 合集下载是一次性整包拉取，使用独立于搜索超时的更长时限，避免慢站大包被搜索超时误杀。
+    private const val FETCH_CONNECT_MS = 15_000
+    private const val FETCH_READ_MS = 60_000
+
+    private fun fetchIfUrl(input: String): String {
         val t = input.trim()
         if (!t.startsWith("http://") && !t.startsWith("https://")) return t
         val headers = mapOf(
@@ -988,7 +1111,11 @@ internal object LegadoImport {
             "Accept" to "application/json, text/plain, */*",
             "Accept-Encoding" to "identity"
         )
-        return LegadoHttp.get(t, headers, timeoutMs)
+        return try {
+            LegadoHttp.request(t, headers, FETCH_CONNECT_MS, FETCH_READ_MS, "GET")
+        } catch (t: Throwable) {
+            throw IOException(describeNetworkError(t), t)
+        }
     }
 
     /** 从返回体、书源本身或链接里推断源合集名称：单条书源用其自身名称，多条或仓库用集合名/域名。 */
@@ -1019,11 +1146,10 @@ internal object LegadoImport {
     suspend fun importText(
         input: String,
         existing: List<SourceItem>,
-        timeoutMs: Int,
         preferredCollection: String = ""
     ): LegadoImportResult =
         withContext(Dispatchers.IO) {
-            val body = fetchIfUrl(input, timeoutMs)
+            val body = fetchIfUrl(input)
             val arr = extractArray(body)
             val collection = preferredCollection.trim().ifBlank { extractCollectionName(body, input, arr) }
             val existingKeys = existing.map { "${it.name}|${it.address}" }.toMutableSet()

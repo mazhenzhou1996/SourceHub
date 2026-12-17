@@ -633,7 +633,6 @@ internal fun LegadoImportDialog(
                             val result = LegadoImport.importText(
                                 text,
                                 existing,
-                                netTimeoutMs(prefs),
                                 preferredCollection = name.trim()
                             )
                             if (result.items.isEmpty()) {

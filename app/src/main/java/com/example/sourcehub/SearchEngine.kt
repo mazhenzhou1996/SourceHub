@@ -65,7 +65,7 @@ internal object SearchEngine {
                         } catch (c: CancellationException) {
                             throw c
                         } catch (t: Throwable) {
-                            SourceSearchStatus(source.id, source.name, 0, t.message ?: "请求失败") to emptyList()
+                            SourceSearchStatus(source.id, source.name, 0, describeNetworkError(t)) to emptyList()
                         }
                     }
                 }

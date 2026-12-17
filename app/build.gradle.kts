@@ -4,7 +4,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 // 版本号只在这里改，应用名后缀自动跟它一致
-val appVersionName = "0.3.25"
+val appVersionName = "0.3.26"
 
 android {
     namespace = "com.example.sourcehub"
@@ -13,7 +13,7 @@ android {
         applicationId = "com.example.sourcehub"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
+        versionCode = 29
         versionName = appVersionName
         resValue("string", "app_name", "SourceHub $appVersionName")
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }

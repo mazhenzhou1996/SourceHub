@@ -24,6 +24,7 @@ emu-log.txt
 shots2/
 emu-win.log
 *.zip
+.tmp_collection.json
 
 *.apk
 *.zip
