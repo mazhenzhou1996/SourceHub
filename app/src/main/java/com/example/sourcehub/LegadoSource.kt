@@ -596,37 +596,100 @@ internal object LegadoRules {
         }.getOrDefault(value)
     }
 
-    private fun cssExtract(html: String, selectorRaw: String, baseUrl: String): String {
-        val selector = selectorRaw.trim().ifEmpty { "body" }
-        val doc: Document = Jsoup.parse(html, baseUrl)
-        var attr: String? = null
-        var css = selector
-        val at = selector.lastIndexOf('@')
-        if (at > 0) {
-            val tail = selector.substring(at + 1).trim()
-            if (tail.isNotEmpty() && tail.matches(Regex("[A-Za-z_:][A-Za-z0-9_\\-:]*"))) {
-                attr = tail
-                css = selector.substring(0, at).trim()
-            }
+    private val LEGADO_ATTRS = setOf(
+        "text", "owntext", "textnodes", "html", "outerhtml", "all", "href", "src",
+        "content", "title", "alt", "value", "onclick", "data-src", "data-original"
+    )
+
+    /** 解析单个 Legado 简写片段：返回 (CSS 选择器, 选取下标, 排除下标)。 */
+    private fun parseSegment(segRaw: String): Triple<String, List<Int>, List<Int>> {
+        var seg = segRaw.trim()
+        val excl = ArrayList<Int>()
+        val bang = seg.indexOf('!')
+        if (bang > 0) {
+            excl.addAll(seg.substring(bang + 1).split(':').mapNotNull { it.trim().toIntOrNull() })
+            seg = seg.substring(0, bang)
         }
-        val el: Element? = runCatching {
-            if (css.startsWith("json:")) null else doc.selectFirst(css) ?: doc.select(css).firstOrNull()
-        }.getOrNull()
-        if (el == null) {
-            // 选器可能用了 Legado 的 class.name 简写
-            val alt = runCatching { doc.selectFirst(".$css") }.getOrNull()
-            if (alt == null) return ""
-            return extractEl(alt, attr)
+        // 含括号 / 空格 / 组合器 / 属性 / id，按裸 CSS 处理
+        if (seg.contains("(") || seg.contains(" ") || seg.contains(">") || seg.contains("[") || seg.contains("#")) {
+            return Triple(seg, emptyList(), excl)
         }
-        return extractEl(el, attr)
+        // 从右向左收集尾随数字下标：.1 、:2:5 或 .1:2:5（负数表示倒数）
+        val picks = ArrayList<Int>()
+        var idx = seg.length
+        while (idx > 0) {
+            val cut = Regex("""[.:]-?\d+$""").find(seg.substring(0, idx)) ?: break
+            picks.add(0, cut.value.trimStart('.', ':').toInt())
+            idx = cut.range.first
+        }
+        val base = seg.substring(0, idx).trim().ifEmpty { seg }
+        val css = when {
+            base.startsWith("id.") -> "#" + base.removePrefix("id.")
+            base.startsWith("class.") -> "." + base.removePrefix("class.")
+            base.startsWith("tag.") -> base.removePrefix("tag.")
+            else -> base
+        }
+        return Triple(css, picks, excl)
     }
 
-    private fun extractEl(el: Element, attr: String?): String = when (attr?.lowercase()) {
+    private fun applyPicks(els: List<Element>, picks: List<Int>, excl: List<Int>): List<Element> {
+        if (els.isEmpty()) return els
+        var pool = els
+        if (excl.isNotEmpty()) pool = pool.filterIndexed { i, _ -> i !in excl }
+        if (picks.isEmpty()) return pool
+        val out = ArrayList<Element>()
+        for (p in picks) {
+            val i = if (p < 0) pool.size + p else p
+            if (i in pool.indices) out.add(pool[i])
+        }
+        return out.ifEmpty { pool }
+    }
+
+    /** 按 `@` 分段的 Legado 选择器链逐级下钻，返回匹配元素集合。 */
+    private fun legadoWalk(root: Element, chain: String): List<Element> {
+        val segments = chain.split('@').map { it.trim() }.filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return listOf(root)
+        var set: List<Element> = listOf(root)
+        for (seg in segments) {
+            val (css, picks, excl) = parseSegment(seg)
+            val next = ArrayList<Element>()
+            for (el in set) {
+                val found = runCatching { el.select(css) }.getOrNull() ?: emptyList()
+                next.addAll(applyPicks(found, picks, excl))
+            }
+            set = next
+            if (set.isEmpty()) break
+        }
+        return set
+    }
+
+    private fun extractAttr(el: Element, attr: String?): String = when (attr?.lowercase()) {
         null, "text" -> el.text()
+        "owntext" -> el.ownText()
+        "textnodes" -> el.textNodes().joinToString("\n") { it.wholeText }
         "html" -> el.html()
         "outerhtml" -> el.outerHtml()
         "all" -> el.text()
         else -> el.attr(attr).ifBlank { "" }
+    }
+
+    private fun cssExtract(html: String, selectorRaw: String, baseUrl: String): String {
+        val selector = selectorRaw.trim().ifEmpty { "body" }
+        val doc: Document = Jsoup.parse(html, baseUrl)
+        var attr: String? = null
+        var chain = selector
+        val at = selector.lastIndexOf('@')
+        if (at > 0) {
+            val tail = selector.substring(at + 1).trim()
+            val tailOk = tail.isNotEmpty() && tail.matches(Regex("[A-Za-z_:][A-Za-z0-9_\\-:]*"))
+            if (tailOk && (tail.lowercase() in LEGADO_ATTRS || tail.matches(Regex("[A-Za-z][A-Za-z0-9\\-]*")))) {
+                attr = tail
+                chain = selector.substring(0, at).trim()
+            }
+        }
+        val els = legadoWalk(doc.body(), chain)
+        val el = els.firstOrNull() ?: return ""
+        return extractAttr(el, attr)
     }
 
     private fun xpathExtract(html: String, xpath: String, baseUrl: String): String {
@@ -809,9 +872,9 @@ internal object LegadoRules {
                     }
                 }
                 val doc = Jsoup.parse(content, ctx.baseUrl)
-                val els = runCatching { if (sel.isEmpty()) doc.getAllElements() else doc.select(sel) }.getOrNull() ?: return emptyList()
+                val els = runCatching { legadoWalk(doc.body(), sel) }.getOrNull() ?: emptyList()
                 els.map { el ->
-                    val valText = if (attr != null) extractEl(el, attr) else el.text()
+                    val valText = if (attr != null) extractAttr(el, attr) else el.text()
                     RuleNode(html = if (attr == null) el.outerHtml() else "<div>${escapeHtml(valText)}</div>", text = valText)
                 }.let { nodes ->
                     if (pattern != null) nodes.map { n ->
