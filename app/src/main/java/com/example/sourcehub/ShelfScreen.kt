@@ -22,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -132,7 +131,7 @@ internal fun shelfBookToResource(b: ShelfBook): ResourceItem {
     )
 }
 
-/** 源模块底部导航栏：书架 / 源管理 / 订阅 / 设置。 */
+/** 源模块底部导航栏：书架 / 源管理 / 设置。 */
 @Composable
 internal fun SourceBottomBar(
     current: String,
@@ -162,14 +161,6 @@ internal fun SourceBottomBar(
                     key = "sources",
                     label = "源管理",
                     icon = Icons.Default.List,
-                    current = current,
-                    onSelect = onSelect,
-                    modifier = Modifier.weight(1f)
-                )
-                BottomTab(
-                    key = "subscribe",
-                    label = "订阅",
-                    icon = Icons.Default.Star,
                     current = current,
                     onSelect = onSelect,
                     modifier = Modifier.weight(1f)

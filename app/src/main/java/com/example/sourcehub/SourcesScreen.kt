@@ -61,7 +61,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 internal data class SourceItem(
     val id: Long,
@@ -146,6 +154,44 @@ internal fun saveSubscriptions(prefs: SharedPreferences, subs: List<SourceSubscr
     prefs.edit().putString(KEY_SUBSCRIPTIONS, arr.toString()).apply()
 }
 
+/** 源可用性测试的共享状态：测试在独立作用域里跑，切换底部 Tab / 进出详情后继续并保留结果。 */
+internal object SourceTestState {
+    var health by mutableStateOf<Map<Long, Boolean>>(emptyMap())
+    var checking by mutableStateOf(false)
+    var checkedCount by mutableIntStateOf(0)
+    var seq by mutableIntStateOf(0)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // 并发测试所有源：每个源最多重试一次，仍无响应的记为失效（名称后显示红色 ✗）
+    fun start(snapshot: List<SourceItem>, timeoutMs: Int) {
+        if (checking) return
+        checking = true
+        checkedCount = 0
+        health = emptyMap()
+        val mySeq = ++seq
+        scope.launch {
+            val semaphore = Semaphore(6)
+            val results = runCatching {
+                coroutineScope {
+                    snapshot.map { s ->
+                        async {
+                            semaphore.withPermit {
+                                val ok = SourceHealth.probe(s, timeoutMs)
+                                if (mySeq == seq) checkedCount++
+                                s.id to ok
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }.getOrDefault(emptyList())
+            if (mySeq == seq) {
+                health = results.toMap()
+                checking = false
+            }
+        }
+    }
+}
+
 @Composable
 internal fun SourcesScreen(
     onMenu: () -> Unit,
@@ -168,11 +214,10 @@ internal fun SourcesScreen(
     var expandedSites by remember { mutableStateOf(setOf<Long>()) }
     var manageMode by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<SourceItem?>(null) }
-    var health by remember { mutableStateOf<Map<Long, Boolean>>(emptyMap()) }
-    var checking by remember { mutableStateOf(false) }
-    var checkedCount by remember { mutableIntStateOf(0) }
+    val health = SourceTestState.health
+    val checking = SourceTestState.checking
+    val checkedCount = SourceTestState.checkedCount
     var pendingPrune by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
 
     fun persist(next: List<SourceItem>) {
         items = next
@@ -180,26 +225,14 @@ internal fun SourcesScreen(
     }
 
     fun runCheck() {
-        if (checking) return
-        checking = true
-        checkedCount = 0
-        health = emptyMap()
-        scope.launch {
-            val result = HashMap<Long, Boolean>()
-            for (s in items) {
-                result[s.id] = SourceHealth.probe(s, netTimeoutMs(prefs))
-                checkedCount++
-            }
-            health = result
-            checking = false
-        }
+        SourceTestState.start(items, netTimeoutMs(prefs))
     }
 
     val deadIds = health.filter { !it.value }.keys
 
     fun pruneDead() {
         persist(items.filterNot { it.id in deadIds })
-        health = emptyMap()
+        SourceTestState.health = emptyMap()
         pendingPrune = false
     }
 
@@ -229,20 +262,22 @@ internal fun SourcesScreen(
         onToggleSearch = {},
         onCollapseSearch = {},
         extraActions = {
+            val whiteText = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = Color.White)
+            val stateText = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                contentColor = if (manageMode) Color(0xFFFFE082) else Color.White
+            )
             TextButton(
                 onClick = { manageMode = !manageMode },
-                colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-                    contentColor = if (manageMode) Color(0xFFFFE082) else Color.White
-                )
+                colors = stateText
             ) { Text(if (manageMode) "完成" else "管理") }
             if (checking) {
-                TextButton(onClick = {}) { Text("检测中 $checkedCount/${items.size}") }
-            } else if (health.isEmpty()) {
-                TextButton(onClick = { runCheck() }) { Text("检测可用性") }
+                TextButton(onClick = {}, colors = whiteText) { Text("测试中 $checkedCount/${items.size}") }
+            } else {
+                TextButton(onClick = { runCheck() }, colors = whiteText) { Text("测试") }
             }
             if (deadIds.isNotEmpty()) {
                 TextButton(onClick = { pendingPrune = true }) {
-                    Text("剔除失效 ${deadIds.size}", color = MaterialTheme.colorScheme.error)
+                    Text("剔除失效 ${deadIds.size}", color = Color(0xFFFFCDD2))
                 }
             }
         },
@@ -335,6 +370,7 @@ internal fun SourcesScreen(
                 TextButton(onClick = {
                     persist(items.filter { it.id != target.id })
                     expandedSites = expandedSites - target.id
+                    SourceTestState.health = SourceTestState.health - target.id
                     pendingDelete = null
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
@@ -478,23 +514,37 @@ private fun SourceSiteRow(
                 .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (health != null) {
-                val dotColor = if (health) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
-                Box(
-                    Modifier
-                        .size(8.dp)
-                        .background(dotColor, shape = androidx.compose.foundation.shape.CircleShape)
-                )
-                Spacer(Modifier.width(8.dp))
-            }
-            Text(
-                item.name.ifBlank { item.address },
+            Row(
                 modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    item.name.ifBlank { item.address },
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                // 测试结果标记紧跟书源名称：有问题显示红色 ✗，正常显示绿色 ✓
+                if (health == false) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "✗",
+                        color = Color(0xFFD32F2F),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                } else if (health == true) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "✓",
+                        color = Color(0xFF2E7D32),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
+            }
             Spacer(Modifier.width(6.dp))
             if (manageMode) {
                 Surface(

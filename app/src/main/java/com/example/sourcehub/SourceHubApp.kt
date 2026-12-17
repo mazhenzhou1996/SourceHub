@@ -131,18 +131,6 @@ internal fun SourceHubApp() {
                                 },
                                 bottomBar = bottomBar
                             )
-                            "subscribe" -> SubscriptionScreen(
-                                onMenu = { menuOpen = true },
-                                onOpenCollection = { name ->
-                                    SourceExpandRequest.name = name
-                                    sourceTab = "sources"
-                                },
-                                onSearchRepo = { name ->
-                                    SearchSession.launch("", null, onlyCollection = name, contentOnly = true)
-                                    sourceRoute = "search"
-                                },
-                                bottomBar = bottomBar
-                            )
                             "settings" -> SettingsScreen(
                                 generalOrientation = generalOrientation,
                                 onGeneralOrientationChange = onOrientationChange,

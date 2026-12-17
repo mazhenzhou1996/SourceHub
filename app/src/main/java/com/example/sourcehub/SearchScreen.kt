@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +53,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 搜索/详情之间的共享会话，切换页面（重建组合）时结果不丢。 */
 internal object SearchSession {
@@ -496,6 +500,37 @@ internal fun ResourceDetailScreen(
     }
     var shelfBooks by remember { mutableStateOf(loadShelf(prefs)) }
     val inShelf = shelfBooks.any { it.sourceId == item.sourceId && it.title == item.title }
+    val scope = rememberCoroutineScope()
+    var bookOpening by remember(item.sourceId, item.tocUrl, item.pageUrl) { mutableStateOf(false) }
+    var bookOpenMessage by remember(item.sourceId, item.tocUrl, item.pageUrl) { mutableStateOf<String?>(null) }
+
+    // 书源里的书一律在本应用内打开：先加载目录，再直接进入正文阅读页，不调用浏览器。
+    fun openBookInApp() {
+        val s = bookSource ?: return
+        if (bookOpening) return
+        bookOpening = true
+        bookOpenMessage = "正在加载目录…"
+        scope.launch {
+            try {
+                val chapters = withContext(Dispatchers.IO) {
+                    LegadoService.loadToc(s, item.tocUrl.ifBlank { item.pageUrl }, netTimeoutMs(prefs))
+                }
+                val first = chapters.firstOrNull()
+                if (first == null) {
+                    bookOpenMessage = "没有获取到章节，无法在应用内打开"
+                } else {
+                    ReaderSession.launch(s.id, item.title, first.name, first.url)
+                    bookOpenMessage = null
+                    bookOpening = false
+                    onOpenReader()
+                    return@launch
+                }
+            } catch (t: Throwable) {
+                bookOpenMessage = "打开失败：${describeNetworkError(t)}"
+            }
+            bookOpening = false
+        }
+    }
 
     HubScreen(
         title = "资源详情",
@@ -714,7 +749,11 @@ internal fun ResourceDetailScreen(
                         LinkRow(
                             link = link,
                             title = item.title,
-                            onCopy = { copyToClipboard(context, link.url, "链接已复制") }
+                            onCopy = { copyToClipboard(context, link.url, "链接已复制") },
+                            openInAppLabel = if (bookSource != null && link.type == LinkType.PAGE) "开始阅读" else null,
+                            onOpenInApp = if (bookSource != null && link.type == LinkType.PAGE) {
+                                ({ openBookInApp() })
+                            } else null
                         )
                     }
                 }
@@ -734,7 +773,17 @@ internal fun ResourceDetailScreen(
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                             TextButton(onClick = { copyToClipboard(context, item.pageUrl) }) { Text("复制") }
-                            TextButton(onClick = { openExternalLink(context, item.pageUrl) }) { Text("在浏览器打开") }
+                            if (bookSource == null) {
+                                TextButton(onClick = { openExternalLink(context, item.pageUrl) }) { Text("在浏览器打开") }
+                            } else {
+                                // 书源书籍不调用浏览器，改为在应用内直接打开阅读
+                                TextButton(onClick = { openBookInApp() }, enabled = !bookOpening) {
+                                    Text(if (bookOpening) "正在打开…" else "在应用内阅读")
+                                }
+                            }
+                        }
+                        bookOpenMessage?.let { msg ->
+                            Text(msg, style = MaterialTheme.typography.labelSmall, color = TextMuted)
                         }
                     }
                 }
@@ -748,7 +797,9 @@ internal fun ResourceDetailScreen(
 private fun LinkRow(
     link: ResourceLink,
     title: String,
-    onCopy: () -> Unit
+    onCopy: () -> Unit,
+    openInAppLabel: String? = null,
+    onOpenInApp: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
@@ -815,11 +866,19 @@ private fun LinkRow(
                 }
                 LinkType.PAGE -> {
                     TextButton(onClick = onCopy) { Text("复制") }
-                    Button(
-                        onClick = { openExternalLink(context, link.url) },
-                        shape = RectangleShape,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                    ) { Text("打开") }
+                    if (onOpenInApp != null) {
+                        Button(
+                            onClick = onOpenInApp,
+                            shape = RectangleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) { Text(openInAppLabel ?: "打开") }
+                    } else {
+                        Button(
+                            onClick = { openExternalLink(context, link.url) },
+                            shape = RectangleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) { Text("打开") }
+                    }
                 }
             }
         }
