@@ -69,6 +69,7 @@ internal object SearchSession {
     var error by mutableStateOf<String?>(null)
     var detail by mutableStateOf<ResourceItem?>(null)
     var requestSeq by mutableIntStateOf(0)
+    var finishedSeq by mutableIntStateOf(-1)
     var searchedCount by mutableIntStateOf(0)
     var totalCount by mutableIntStateOf(0)
 
@@ -122,8 +123,14 @@ internal fun SearchScreen(
 
     LaunchedEffect(SearchSession.requestSeq) {
         val q = SearchSession.query
+        val seq = SearchSession.requestSeq
         if (q.isBlank()) {
             SearchSession.report = null
+            SearchSession.loading = false
+            return@LaunchedEffect
+        }
+        // 这次请求已有结果（例如从详情页返回）：直接复用，不再重复搜索
+        if (seq == SearchSession.finishedSeq && SearchSession.report != null) {
             SearchSession.loading = false
             return@LaunchedEffect
         }
@@ -140,15 +147,22 @@ internal fun SearchScreen(
                 onlySourceId = SearchSession.onlySourceId,
                 onlyCollection = SearchSession.onlyCollection,
                 onProgress = { done, total ->
-                    SearchSession.searchedCount = done
-                    SearchSession.totalCount = total
+                    if (seq == SearchSession.requestSeq) {
+                        SearchSession.searchedCount = done
+                        SearchSession.totalCount = total
+                    }
                 }
             )
-            SearchSession.report = report
+            if (seq == SearchSession.requestSeq) {
+                SearchSession.report = report
+                SearchSession.finishedSeq = seq
+            }
         } catch (t: Throwable) {
-            SearchSession.error = describeNetworkError(t)
+            // 新一轮搜索开始会让旧协程被取消：取消不是错误，不能把「搜索出错」写到界面上
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            if (seq == SearchSession.requestSeq) SearchSession.error = describeNetworkError(t)
         }
-        SearchSession.loading = false
+        if (seq == SearchSession.requestSeq) SearchSession.loading = false
     }
 
     val report = SearchSession.report
@@ -167,6 +181,8 @@ internal fun SearchScreen(
     val grouped = remember(visible) {
         visible.groupBy { it.sourceName }.map { (name, list) -> name to list }
     }
+    // 每个站点默认只展示前 4 条，其余折叠；新一次搜索报告回来后重置展开状态
+    var expandedGroups by remember(report) { mutableStateOf(setOf<String>()) }
     val statusByName = remember(report) {
         report?.statuses.orEmpty().associateBy { it.sourceName }
     }
@@ -316,13 +332,35 @@ internal fun SearchScreen(
                             }
                         }
                         grouped.forEach { (name, list) ->
+                            val expanded = name in expandedGroups
+                            val shown = if (expanded || list.size <= 4) list else list.take(4)
                             item(key = "group-$name") {
                                 SourceGroupHeader(name = name, count = list.size, status = statusByName[name])
                             }
-                            items(list, key = { it.uid }) { item ->
+                            items(shown, key = { it.uid }) { item ->
                                 ResourceCard(item = item) {
                                     SearchSession.detail = item
                                     onOpenDetail(item)
+                                }
+                            }
+                            if (list.size > 4) {
+                                item(key = "group-more-$name") {
+                                    TextButton(
+                                        onClick = {
+                                            expandedGroups = if (name in expandedGroups) {
+                                                expandedGroups - name
+                                            } else {
+                                                expandedGroups + name
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            if (name in expandedGroups) "收起" else "展开其余 ${list.size - 4} 条",
+                                            color = ShelfBarBlue,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
                                 }
                             }
                         }
