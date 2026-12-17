@@ -121,7 +121,7 @@ internal object LegadoHttp {
                 conn.outputStream.use { it.write(bodyBytes) }
             }
             val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
+            if (code !in 200..299) throw IOException(httpStatusMessage(code))
             val bytes = conn.inputStream.use { it.readBytes() }
             val ct = conn.contentType.orEmpty()
             val ctCsName = Regex("charset=([\\w\\-]+)", RegexOption.IGNORE_CASE).find(ct)?.groupValues?.get(1)
@@ -185,6 +185,18 @@ internal fun describeNetworkError(t: Throwable): String = when (t) {
     is java.net.SocketTimeoutException, is java.io.InterruptedIOException -> "连接超时，源站响应过慢，请稍后重试"
     is javax.net.ssl.SSLException, is java.security.cert.CertPathValidatorException -> "证书不受信任/TLS 连接失败，源站加密配置异常"
     else -> t.message ?: "网络请求失败"
+}
+
+/** 把 HTTP 状态码翻译成手机上易读的中文提示。 */
+internal fun httpStatusMessage(code: Int): String = when (code) {
+    400 -> "请求格式不被源站接受（HTTP 400）"
+    401 -> "需要登录或凭证，源站拒绝访问（HTTP 401）"
+    403 -> "源站拒绝访问（HTTP 403），可能开启了反爬或需要登录"
+    404 -> "页面不存在（HTTP 404），该链接可能已失效"
+    408, 444 -> "源站中断了连接（HTTP $code），可能是反爬拦截或站点不可用"
+    429 -> "请求过于频繁被限流（HTTP 429），请稍后重试"
+    in 500..599 -> "源站服务器错误（HTTP $code），稍后再试"
+    else -> "请求失败（HTTP $code）"
 }
 
 internal data class RuleContext(
@@ -565,8 +577,11 @@ internal object LegadoRules {
         }
     }
 
-    private fun splitRule(rule: String): Triple<String, String?, String?> {
-        val idx = rule.indexOf("##")
+    /** Legado 备选选择器：`a&&b` 或 `a||b` 表示依次尝试，首个非空结果生效。 */
+    private fun splitAlternatives(rule: String): List<String> =
+        rule.split(Regex("&&|\\|\\|")).map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun splitRule(rule: String): Triple<String, String?, String?> {        val idx = rule.indexOf("##")
         if (idx < 0) return Triple(rule, null, null)
         val main = rule.substring(0, idx)
         val rest = rule.substring(idx + 2)
@@ -645,6 +660,14 @@ internal object LegadoRules {
     fun evalField(ruleRaw: String?, content: String, ctx: RuleContext, node: RuleNode = RuleNode(text = content)): String {
         val rule = ruleRaw?.trim().orEmpty()
         if (rule.isEmpty()) return ""
+        for (alt in splitAlternatives(rule)) {
+            val v = evalFieldSingle(alt, content, ctx, node)
+            if (v.isNotBlank()) return v
+        }
+        return ""
+    }
+
+    private fun evalFieldSingle(rule: String, content: String, ctx: RuleContext, node: RuleNode): String {
         val (mainRaw, pattern, replacement) = splitRule(rule)
         var main = mainRaw.trim()
         if (main.isEmpty()) return ""
@@ -727,6 +750,14 @@ internal object LegadoRules {
                 else -> emptyList()
             }
         }
+        for (alt in splitAlternatives(rule)) {
+            val res = evalListSingle(alt, content, ctx)
+            if (res.isNotEmpty()) return res
+        }
+        return emptyList()
+    }
+
+    private fun evalListSingle(rule: String, content: String, ctx: RuleContext): List<RuleNode> {
         val (mainRaw, pattern, replacement) = splitRule(rule)
         val main = mainRaw.trim()
         return when {
@@ -888,6 +919,40 @@ internal object LegadoService {
             source = src
         )
 
+    /** 按 Legado 描述符（method/body/charset/headers）请求一个地址，返回最终绝对地址与响应正文。 */
+    private fun fetchDescriptor(
+        src: LegadoBookSource,
+        baseUrl: String,
+        rawIn: String,
+        ctx: RuleContext,
+        timeoutMs: Int
+    ): Pair<String, String> {
+        var raw = rawIn.trim()
+        if (raw.startsWith("<js>")) raw = raw.removePrefix("<js>").removeSuffix("</js>").trim()
+        val (path0, opts) = parseLegadoDescriptor(raw)
+        val charset = runCatching { opts.charset?.let { Charset.forName(it.trim()) } }.getOrNull() ?: Charsets.UTF_8
+        val filledPath = LegadoRules.interpolate(path0, ctx, null, "")
+            .replace("{{key}}", legadoEncode(ctx.key, charset))
+            .replace("{{page}}", ctx.page.toString())
+        val url = resolveUrl(baseUrl, filledPath)
+        val headers = ctx.headers + opts.headers
+        val body = opts.body?.let {
+            LegadoRules.interpolate(it, ctx, null, "")
+                .replace("{{key}}", legadoEncode(ctx.key, charset))
+                .replace("{{page}}", ctx.page.toString())
+        }
+        val resp = LegadoHttp.request(
+            url = url,
+            headers = headers,
+            connectMs = timeoutMs,
+            readMs = timeoutMs,
+            method = opts.method,
+            body = body,
+            charsetName = opts.charset
+        )
+        return url to resp
+    }
+
     /** 解析列表页（搜索/发现/分类通用）：按 bookList 等字段规则取出资源条目。 */
     private fun parseListPage(
         source: SourceItem,
@@ -1000,9 +1065,8 @@ internal object LegadoService {
             val trimmed = raw.trim()
             val looksLikeList = trimmed.startsWith("[") || trimmed.contains("::") || trimmed.contains("\n")
             if (!looksLikeList && (trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
-                val url = resolveUrl(src.sourceUrl, trimmed)
-                val ctx = ctxFor(src, url, "", 1, timeoutMs)
-                raw = runCatching { LegadoHttp.get(url, ctx.headers, timeoutMs) }.getOrDefault("")
+                val ctx = ctxFor(src, src.sourceUrl, "", 1, timeoutMs)
+                raw = runCatching { fetchDescriptor(src, src.sourceUrl, trimmed, ctx, timeoutMs).second }.getOrDefault("")
             }
             LegadoExplore.parseCategories(raw)
         }
@@ -1013,8 +1077,7 @@ internal object LegadoService {
             val src = parseBookSource(source)
             val base = src.sourceUrl.ifBlank { category.url }
             val ctx = ctxFor(src, base, "", 1, timeoutMs)
-            val pageUrl = resolveUrl(base, category.url.trim())
-            val body = LegadoHttp.get(pageUrl, ctx.headers, timeoutMs)
+            val (pageUrl, body) = fetchDescriptor(src, base, category.url.trim(), ctx, timeoutMs)
             val rule = if (src.ruleExplore.length() > 0) src.ruleExplore else src.ruleSearch
             parseListPage(source, rule, body, pageUrl, ctx, "书源缺少分类列表规则（ruleExplore.bookList）")
         }
@@ -1025,7 +1088,7 @@ internal object LegadoService {
             val tocUrl = bookUrl
             if (tocUrl.isBlank()) throw IOException("缺少目录地址")
             val ctx = ctxFor(src, tocUrl, "", 1, timeoutMs)
-            val body = LegadoHttp.get(tocUrl, ctx.headers, timeoutMs)
+            val (tocFinal, body) = fetchDescriptor(src, tocUrl, tocUrl, ctx, timeoutMs)
             val ruleToc = src.ruleToc
             val listRule = ruleToc.optString("chapterList").ifBlank {
                 if (body.trimStart().startsWith("{")) "$.list[*]" else throw IOException("书源缺少 ruleToc.chapterList")
@@ -1037,7 +1100,7 @@ internal object LegadoService {
             for (node in nodes) {
                 val n = LegadoRules.evalField(nameRule, body, ctx, node).trim()
                 val uRaw = LegadoRules.evalField(urlRule, body, ctx, node).trim()
-                val u = resolveUrl(tocUrl, uRaw)
+                val u = resolveUrl(tocFinal, uRaw)
                 if (n.isBlank() && u.isBlank()) continue
                 chapters.add(LegadoChapter(n.ifBlank { "第${chapters.size + 1}章" }, u))
             }
@@ -1058,7 +1121,7 @@ internal object LegadoService {
                 return@withContext chapterUrl
             }
             val ctx = ctxFor(src, chapterUrl, "", 1, timeoutMs)
-            val body = LeadoFetchOrEmpty(chapterUrl, ctx.headers, timeoutMs)
+            val body = fetchContentOrEmpty(src, chapterUrl, ctx, timeoutMs)
             val raw = LegadoRules.evalField(contentRule, body, ctx)
             if (raw.isBlank()) return@withContext ""
             if (raw.startsWith("http://") || raw.startsWith("https://")) {
@@ -1068,12 +1131,16 @@ internal object LegadoService {
             return@withContext LegadoRules.stripHtml(raw)
         }
 
-    private fun LeadoFetchOrEmpty(url: String, headers: Map<String, String>, timeoutMs: Int): String {
-        return runCatching { LegadoHttp.get(url, headers, timeoutMs) }.getOrElse {
+    private fun fetchContentOrEmpty(
+        src: LegadoBookSource,
+        chapterUrl: String,
+        ctx: RuleContext,
+        timeoutMs: Int
+    ): String =
+        runCatching { fetchDescriptor(src, chapterUrl, chapterUrl, ctx, timeoutMs).second }.getOrElse {
             // 有些视频源没有可读页面，正文规则会直接基于 baseUrl 返回
             ""
         }
-    }
 }
 
 // ---------------- 导入 ----------------

@@ -132,7 +132,7 @@ internal fun SearchScreen(
             )
             SearchSession.report = report
         } catch (t: Throwable) {
-            SearchSession.error = t.message ?: "搜索失败"
+            SearchSession.error = describeNetworkError(t)
         }
         SearchSession.loading = false
     }

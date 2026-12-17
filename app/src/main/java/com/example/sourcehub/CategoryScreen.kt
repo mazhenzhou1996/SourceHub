@@ -61,7 +61,7 @@ internal fun CategoryScreen(
         try {
             items = LegadoService.explore(s, c, netTimeoutMs(prefs))
         } catch (t: Throwable) {
-            error = t.message ?: "加载失败"
+            error = describeNetworkError(t)
         }
         loading = false
     }

@@ -103,7 +103,7 @@ internal fun ReaderScreen(
             }
             ReaderSession.content = text.ifBlank { "（本章没有获取到正文内容）" }
         } catch (t: Throwable) {
-            ReaderSession.error = t.message ?: "正文加载失败"
+            ReaderSession.error = describeNetworkError(t)
         }
         ReaderSession.loading = false
     }
@@ -203,7 +203,7 @@ internal fun LegadoBookSection(
                 LegadoService.loadToc(source, tocUrl, netTimeoutMs(prefs))
             }
         } catch (t: Throwable) {
-            error = t.message ?: "目录加载失败"
+            error = describeNetworkError(t)
         }
         loading = false
     }
@@ -276,7 +276,7 @@ internal fun LegadoBookSection(
                                                 onOpenReader()
                                             }
                                         } catch (t: Throwable) {
-                                            actionMessage = "解析失败：${t.message ?: "未知错误"}"
+                                            actionMessage = "解析失败：${describeNetworkError(t)}"
                                         }
                                     }
                                 }
