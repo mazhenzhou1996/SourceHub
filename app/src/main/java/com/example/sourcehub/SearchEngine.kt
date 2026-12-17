@@ -42,7 +42,8 @@ internal object SearchEngine {
         timeoutMs: Int,
         concurrency: Int,
         onlySourceId: Long? = null,
-        onlyCollection: String? = null
+        onlyCollection: String? = null,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): SearchReport = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         val targets = sources.filter {
@@ -50,15 +51,16 @@ internal object SearchEngine {
                 (onlySourceId == null || it.id == onlySourceId) &&
                 (onlyCollection == null || it.collection.ifBlank { it.name } == onlyCollection)
         }
+        val total = targets.size
+        onProgress(0, total)
         val semaphore = Semaphore(concurrency.coerceAtLeast(1))
+        var done = 0
         val pairs = coroutineScope {
             targets.map { source ->
                 async {
                     semaphore.withPermit {
                         try {
-                            val list = withTimeout(timeoutMs.toLong()) {
-                                AdapterRegistry.adapterFor(source).search(source, query, timeoutMs)
-                            }
+                            val list = searchWithRetry(source, query, timeoutMs)
                             SourceSearchStatus(source.id, source.name, list.size) to list
                         } catch (t: TimeoutCancellationException) {
                             SourceSearchStatus(source.id, source.name, 0, "超时") to emptyList()
@@ -66,7 +68,7 @@ internal object SearchEngine {
                             throw c
                         } catch (t: Throwable) {
                             SourceSearchStatus(source.id, source.name, 0, describeNetworkError(t)) to emptyList()
-                        }
+                        }.also { onProgress(++done, total) }
                     }
                 }
             }.awaitAll()
@@ -85,6 +87,29 @@ internal object SearchEngine {
             statuses = pairs.map { it.first },
             elapsedMs = System.currentTimeMillis() - started
         )
+    }
+
+    /** 初次请求遇超时 / 连接类 / 服务器临时错误时，自动重试一次；其余错误不重试。 */
+    private suspend fun searchWithRetry(source: SourceItem, query: String, timeoutMs: Int): List<ResourceItem> {
+        var last: Throwable? = null
+        repeat(2) { attempt ->
+            try {
+                return withTimeout(timeoutMs.toLong()) {
+                    AdapterRegistry.adapterFor(source).search(source, query, timeoutMs)
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                last = t
+                val msg = describeNetworkError(t)
+                val retryable = t is TimeoutCancellationException || t is IOException ||
+                    msg.contains("超时") || msg.contains("连接") || msg.contains("限流") ||
+                    msg.contains("服务器") || msg.contains("中断") || msg.contains("429")
+                if (attempt == 0 && retryable) return@repeat
+                throw t
+            }
+        }
+        throw last ?: IOException("未知错误")
     }
 }
 
@@ -429,8 +454,7 @@ internal object JsonIndexAdapter : SourceAdapter {
     }
 }
 
-private fun parseJsonIndex(text: String, source: SourceItem, query: String, base: String = ""): List<ResourceItem> {
-    val trimmed = text.trim()
+private fun parseJsonIndex(text: String, source: SourceItem, query: String, base: String = ""): List<ResourceItem> {    val trimmed = text.trim()
     val arr: JSONArray = when {
         trimmed.startsWith("[") -> JSONArray(trimmed)
         else -> {
@@ -509,4 +533,31 @@ private fun parseJsonIndex(text: String, source: SourceItem, query: String, base
         )?.let { out.add(it) }
     }
     return out
+}
+
+/** 源站可用性探测：对根站发起一次 GET，超时 / 连接类错误自动重试一次，仍失败判定为不可用。 */
+internal object SourceHealth {
+    suspend fun probe(source: SourceItem, timeoutMs: Int): Boolean = withContext(Dispatchers.IO) {
+        val raw = source.address.trim().substringBefore('?').substringBefore('#').ifBlank { return@withContext false }
+        var url = raw
+        if (url.contains("{query}")) url = url.replace("{query}", "")
+        repeat(2) { attempt ->
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(url).openConnection() as HttpURLConnection
+                conn.connectTimeout = (timeoutMs / 2).coerceAtLeast(300)
+                conn.readTimeout = (timeoutMs / 2).coerceAtLeast(300)
+                conn.instanceFollowRedirects = true
+                conn.requestMethod = "GET"
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Mobile Safari/537.36")
+                val code = conn.responseCode
+                return@withContext code in 200..399
+            } catch (_: Throwable) {
+                if (attempt == 1) return@withContext false
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        false
+    }
 }

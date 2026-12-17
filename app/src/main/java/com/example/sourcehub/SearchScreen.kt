@@ -65,6 +65,8 @@ internal object SearchSession {
     var error by mutableStateOf<String?>(null)
     var detail by mutableStateOf<ResourceItem?>(null)
     var requestSeq by mutableIntStateOf(0)
+    var searchedCount by mutableIntStateOf(0)
+    var totalCount by mutableIntStateOf(0)
 
     fun launch(
         query: String,
@@ -77,6 +79,8 @@ internal object SearchSession {
         this.onlyCollection = onlyCollection
         this.contentOnly = contentOnly
         this.error = null
+        this.searchedCount = 0
+        this.totalCount = 0
         if (this.query.isBlank()) {
             this.report = null
             this.loading = false
@@ -121,6 +125,8 @@ internal fun SearchScreen(
         }
         SearchSession.loading = true
         SearchSession.error = null
+        SearchSession.searchedCount = 0
+        SearchSession.totalCount = 0
         try {
             val report = SearchEngine.search(
                 query = q,
@@ -128,7 +134,11 @@ internal fun SearchScreen(
                 timeoutMs = netTimeoutMs(prefs),
                 concurrency = netConcurrency(prefs),
                 onlySourceId = SearchSession.onlySourceId,
-                onlyCollection = SearchSession.onlyCollection
+                onlyCollection = SearchSession.onlyCollection,
+                onProgress = { done, total ->
+                    SearchSession.searchedCount = done
+                    SearchSession.totalCount = total
+                }
             )
             SearchSession.report = report
         } catch (t: Throwable) {
@@ -148,6 +158,13 @@ internal fun SearchScreen(
         if (selectedType == null) list else list.filter { item ->
             item.links.any { it.type.label == selectedType }
         }
+    }
+    // 按书源站点分组（保持首次出现顺序）
+    val grouped = remember(visible) {
+        visible.groupBy { it.sourceName }.map { (name, list) -> name to list }
+    }
+    val statusByName = remember(report) {
+        report?.statuses.orEmpty().associateBy { it.sourceName }
     }
 
     HubScreen(
@@ -205,13 +222,29 @@ internal fun SearchScreen(
         Box(Modifier.fillMaxSize().nestedScroll(headerScroll.connection)) {
             when {
                 SearchSession.loading -> {
+                    val done = SearchSession.searchedCount
+                    val total = SearchSession.totalCount
                     Column(
-                        Modifier.fillMaxSize().padding(top = headerVisibleDp + 48.dp),
+                        Modifier.fillMaxSize().padding(top = headerVisibleDp + 48.dp, start = 24.dp, end = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         CircularProgressIndicator(color = ShelfBarBlue)
                         Spacer(Modifier.height(14.dp))
                         Text("正在并发搜索${if (scopeName != null) "「$scopeName」" else "已启用的来源"}…", color = TextMuted)
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "已搜索 $done / 全部 $total",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (total > 0) {
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                progress = { (done.toFloat() / total).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = ShelfBarBlue
+                            )
+                        }
                     }
                 }
                 SearchSession.error != null -> {
@@ -278,10 +311,15 @@ internal fun SearchScreen(
                                 )
                             }
                         }
-                        items(visible, key = { it.uid }) { item ->
-                            ResourceCard(item = item) {
-                                SearchSession.detail = item
-                                onOpenDetail(item)
+                        grouped.forEach { (name, list) ->
+                            item(key = "group-$name") {
+                                SourceGroupHeader(name = name, count = list.size, status = statusByName[name])
+                            }
+                            items(list, key = { it.uid }) { item ->
+                                ResourceCard(item = item) {
+                                    SearchSession.detail = item
+                                    onOpenDetail(item)
+                                }
                             }
                         }
                     }
@@ -327,10 +365,39 @@ private fun SearchSummary(report: SearchReport, visibleCount: Int) {
     }
 }
 
+@Composable
+private fun SourceGroupHeader(name: String, count: Int, status: SourceSearchStatus?) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            name,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = ShelfBarBlue,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text("$count 条", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+        if (status?.error != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                status.error,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun ResourceCard(item: ResourceItem, onClick: () -> Unit) {
-    Surface(
+internal fun ResourceCard(item: ResourceItem, onClick: () -> Unit) {    Surface(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         color = Color.White,
         border = BorderStroke(1.dp, CardBorder),

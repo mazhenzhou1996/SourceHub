@@ -610,12 +610,18 @@ internal object LegadoRules {
             excl.addAll(seg.substring(bang + 1).split(':').mapNotNull { it.trim().toIntOrNull() })
             seg = seg.substring(0, bang)
         }
-        // 含括号 / 空格 / 组合器 / 属性 / id，按裸 CSS 处理
-        if (seg.contains("(") || seg.contains(" ") || seg.contains(">") || seg.contains("[") || seg.contains("#")) {
-            return Triple(seg, emptyList(), excl)
+        // 方括号下标 [0]
+        val bracket = Regex("""\[(\d+)\]$""").find(seg)
+        val bracketPick = bracket?.groupValues?.get(1)?.toIntOrNull()
+        if (bracket != null) seg = seg.substring(0, bracket.range.first).trim()
+        // 含括号 / 组合器 / id / CSS 属性选择器（带 =），按裸 CSS 处理
+        if (seg.contains("(") || seg.contains(">") || seg.contains("#") ||
+            (seg.contains("[") && seg.contains("="))
+        ) {
+            return Triple(seg, listOfNotNull(bracketPick), excl)
         }
-        // 从右向左收集尾随数字下标：.1 、:2:5 或 .1:2:5（负数表示倒数）
         val picks = ArrayList<Int>()
+        bracketPick?.let { picks.add(it) }
         var idx = seg.length
         while (idx > 0) {
             val cut = Regex("""[.:]-?\d+$""").find(seg.substring(0, idx)) ?: break
@@ -625,12 +631,17 @@ internal object LegadoRules {
         val base = seg.substring(0, idx).trim().ifEmpty { seg }
         val css = when {
             base.startsWith("id.") -> "#" + base.removePrefix("id.")
-            base.startsWith("class.") -> "." + base.removePrefix("class.")
+            base.startsWith("class.") -> "." + collapseClass(base.removePrefix("class."))
             base.startsWith("tag.") -> base.removePrefix("tag.")
+            base.startsWith(".") -> "." + collapseClass(base.removePrefix("."))
             else -> base
         }
         return Triple(css, picks, excl)
     }
+
+    /** 多 class 空格写法 `s2 wid` 合并为 CSS `.s2.wid`。 */
+    private fun collapseClass(name: String): String =
+        name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(".")
 
     private fun applyPicks(els: List<Element>, picks: List<Int>, excl: List<Int>): List<Element> {
         if (els.isEmpty()) return els
@@ -686,6 +697,15 @@ internal object LegadoRules {
                 attr = tail
                 chain = selector.substring(0, at).trim()
             }
+        }
+        // 裸属性规则（如 `href`）：取当前行元素 / 首个锚点的对应属性
+        val bareAttr = chain.lowercase()
+        val bareIsAttr = chain.matches(Regex("[A-Za-z][A-Za-z0-9\\-]*")) &&
+            bareAttr in LEGADO_ATTRS
+        if (bareIsAttr) {
+            val root = doc.body()
+            val el = root.selectFirst("a") ?: root
+            return extractAttr(el, chain)
         }
         val els = legadoWalk(doc.body(), chain)
         val el = els.firstOrNull() ?: return ""

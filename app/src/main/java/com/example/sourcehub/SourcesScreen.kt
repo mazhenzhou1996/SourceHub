@@ -44,8 +44,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -166,10 +168,39 @@ internal fun SourcesScreen(
     var expandedSites by remember { mutableStateOf(setOf<Long>()) }
     var manageMode by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<SourceItem?>(null) }
+    var health by remember { mutableStateOf<Map<Long, Boolean>>(emptyMap()) }
+    var checking by remember { mutableStateOf(false) }
+    var checkedCount by remember { mutableIntStateOf(0) }
+    var pendingPrune by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     fun persist(next: List<SourceItem>) {
         items = next
         saveSources(prefs, next)
+    }
+
+    fun runCheck() {
+        if (checking) return
+        checking = true
+        checkedCount = 0
+        health = emptyMap()
+        scope.launch {
+            val result = HashMap<Long, Boolean>()
+            for (s in items) {
+                result[s.id] = SourceHealth.probe(s, netTimeoutMs(prefs))
+                checkedCount++
+            }
+            health = result
+            checking = false
+        }
+    }
+
+    val deadIds = health.filter { !it.value }.keys
+
+    fun pruneDead() {
+        persist(items.filterNot { it.id in deadIds })
+        health = emptyMap()
+        pendingPrune = false
     }
 
     val needle = query.trim()
@@ -204,6 +235,16 @@ internal fun SourcesScreen(
                     contentColor = if (manageMode) Color(0xFFFFE082) else Color.White
                 )
             ) { Text(if (manageMode) "完成" else "管理") }
+            if (checking) {
+                TextButton(onClick = {}) { Text("检测中 $checkedCount/${items.size}") }
+            } else if (health.isEmpty()) {
+                TextButton(onClick = { runCheck() }) { Text("检测可用性") }
+            }
+            if (deadIds.isNotEmpty()) {
+                TextButton(onClick = { pendingPrune = true }) {
+                    Text("剔除失效 ${deadIds.size}", color = MaterialTheme.colorScheme.error)
+                }
+            }
         },
         queryInput = query,
         onQueryInputChange = { query = it },
@@ -262,6 +303,7 @@ internal fun SourcesScreen(
                         },
                         expandedSiteIds = expandedSites,
                         manageMode = manageMode,
+                        healthMap = health,
                         onToggleSiteExpand = { site ->
                             expandedSites = if (site.id in expandedSites) {
                                 expandedSites - site.id
@@ -298,6 +340,25 @@ internal fun SourcesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (pendingPrune) {
+        AlertDialog(
+            onDismissRequest = { pendingPrune = false },
+            shape = RectangleShape,
+            title = { Text("剔除失效源", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("检测到 ${deadIds.size} 个源站无法响应（已自动重试一次）。确定将它们从列表中删除吗？")
+            },
+            confirmButton = {
+                TextButton(onClick = { pruneDead() }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPrune = false }) { Text("取消") }
             }
         )
     }
@@ -357,6 +418,7 @@ private fun SourceGroupCard(
     onToggleExpand: () -> Unit,
     expandedSiteIds: Set<Long>,
     manageMode: Boolean,
+    healthMap: Map<Long, Boolean>,
     onToggleSiteExpand: (SourceItem) -> Unit,
     onToggleSite: (SourceItem, Boolean) -> Unit,
     onDeleteSite: (SourceItem) -> Unit,
@@ -383,6 +445,7 @@ private fun SourceGroupCard(
                         item = site,
                         siteExpanded = site.id in expandedSiteIds,
                         manageMode = manageMode,
+                        health = healthMap[site.id],
                         onToggleExpand = { onToggleSiteExpand(site) },
                         onToggle = { checked -> onToggleSite(site, checked) },
                         onDelete = { onDeleteSite(site) },
@@ -401,6 +464,7 @@ private fun SourceSiteRow(
     item: SourceItem,
     siteExpanded: Boolean,
     manageMode: Boolean,
+    health: Boolean?,
     onToggleExpand: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onDelete: () -> Unit,
@@ -414,6 +478,15 @@ private fun SourceSiteRow(
                 .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (health != null) {
+                val dotColor = if (health) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .background(dotColor, shape = androidx.compose.foundation.shape.CircleShape)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Text(
                 item.name.ifBlank { item.address },
                 modifier = Modifier.weight(1f),
